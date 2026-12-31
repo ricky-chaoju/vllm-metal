@@ -131,8 +131,8 @@ class TestQSAPages:
     def test_past_the_dense_bound_every_attention_page_grows_by_its_index_rows(
         self, turboquant
     ) -> None:
-        # 264 compressed rows and 4 open-group rows of 128 bf16.
-        expected_page = KV_PAGE_BYTES + (264 + 4) * 128 * 2
+        # 264 compressed rows, 4 open-group rows and its position row of 128 bf16.
+        expected_page = KV_PAGE_BYTES + (264 + 4 + 1) * 128 * 2
 
         dense_groups = _scheduler_groups(_qwen4_runner(2051))
         qsa_groups = _scheduler_groups(_qwen4_runner(2052))
@@ -241,6 +241,7 @@ class TestQSAPages:
         compressed = mx.random.normal((32, 32)).astype(mx.float16)
         compressed_blocks = mx.repeat(mx.array([3, 1], dtype=mx.int32), 16)
         open_rows = mx.random.normal((4, 32)).astype(mx.float16)
+        open_positions = mx.array([[70001, 70009, 70013], [5, 6, 7]], dtype=mx.int32)
         blocks = mx.array([3, 1])[:, None]
 
         key_cache, value_cache = get_ops().reshape_and_cache(
@@ -255,6 +256,7 @@ class TestQSAPages:
             0, compressed, compressed_blocks, mx.tile(mx.arange(16), 2)
         )
         index_cache.write_open(0, open_rows, mx.full((4,), 3), mx.arange(4))
+        index_cache.write_open_positions(0, open_positions, mx.array([3, 1]))
 
         read_keys = kv_cache.key_caches[0][mx.array([3, 1])].reshape(128, 2, 64)
         read_values = kv_cache.value_caches[0][mx.array([3, 1])].reshape(128, 2, 64)
@@ -262,10 +264,12 @@ class TestQSAPages:
             0, blocks, mx.arange(16)[None]
         ).reshape(32, 32)
         read_open = index_cache.gather_open(0, mx.array([3]), mx.arange(4))
+        read_positions = index_cache.gather_open_positions(0, mx.array([3, 1]))
         assert mx.array_equal(read_keys, keys)
         assert mx.array_equal(read_values, values)
         assert mx.array_equal(read_compressed, compressed)
         assert mx.array_equal(read_open, open_rows)
+        assert mx.array_equal(read_positions, open_positions)
 
 
 class _SelectionHarness:
@@ -278,7 +282,12 @@ class _SelectionHarness:
     BLOCK = 16
     KV_HEADS = 2
 
-    def __init__(self, *, zero_index_keys: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        zero_index_keys: bool = False,
+        rope_positions: dict[str, np.ndarray] | None = None,
+    ) -> None:
         mx.random.seed(0)
         model = _tiny_qwen4_language_model(**TINY_INDEXER)
         _randomize(model)
@@ -311,6 +320,8 @@ class _SelectionHarness:
         )
         self.width = (self.geometry.n_heads + 1) * self.geometry.head_dim
         self.zero_index_keys = zero_index_keys
+        # ``(3, length)`` M-RoPE positions of the multimodal requests.
+        self.rope_positions = rope_positions or {}
         self.references = {}
 
     def fill_pages_with_nan(self) -> None:
@@ -338,6 +349,12 @@ class _SelectionHarness:
             context_lens=[end for _, _, end, _ in requests],
             offsets=[start for _, start, _, _ in requests],
             cu_seqlens=cu_seqlens,
+            segment_positions=[
+                self._positions(name, start, end)
+                if name in self.rope_positions
+                else None
+                for name, start, end, _ in requests
+            ],
         )
         width = max(len(blocks) for *_, blocks in requests)
         tables = mx.array(
@@ -353,11 +370,8 @@ class _SelectionHarness:
             if start == 0:
                 cache = self.references[name] = QSAKVCache()
             rows = qk[None, lo : lo + end - start]
-            positions = mx.broadcast_to(
-                mx.arange(start, end, dtype=mx.int32)[None, None], (3, 1, end - start)
-            )
             selection = self.attention.indexer.select_from_projected(
-                rows, cache, positions
+                rows, cache, self._positions(name, start, end)
             )
             zeros = mx.zeros((1, self.KV_HEADS, end - start, 1), dtype=mx.bfloat16)
             cache.update_and_fetch(zeros, zeros)
@@ -368,6 +382,11 @@ class _SelectionHarness:
                 groups = np.sort(np.array(selection.selected_blocks[0]), axis=-1)
             reference.append((complete, groups))
         return paged, reference
+
+    def _positions(self, name: str, start: int, end: int) -> mx.array:
+        text = np.broadcast_to(np.arange(end), (3, end))
+        positions = self.rope_positions.get(name, text)[:, None, start:end]
+        return mx.array(positions.astype(np.int32))
 
     def assert_rows_match(self, paged, reference) -> int:
         """Assert each row mlx-vlm selected for picks its groups in its layout.
@@ -395,6 +414,22 @@ class _SelectionCase:
     scored_rows: int
     zero_index_keys: bool = False
     fill_nan: bool = False
+    rope_positions: dict[str, np.ndarray] | None = None
+
+
+def _image_prompt_positions(
+    length: int, *, image_start: int, height: int, width: int
+) -> np.ndarray:
+    """M-RoPE positions of one ``height x width`` image inside ``length`` tokens."""
+    image = image_start + np.stack(
+        [np.zeros(height * width), *np.indices((height, width)).reshape(2, -1)]
+    )
+    num_after = length - image_start - height * width
+    after = image_start + max(height, width) + np.arange(num_after)
+    return np.concatenate(
+        [np.tile(np.arange(image_start), (3, 1)), image, np.tile(after, (3, 1))],
+        axis=1,
+    ).astype(np.int32)
 
 
 def _decode(request: str, start: int, stop: int):
@@ -435,6 +470,22 @@ SELECTION_CASES = (
         scored_rows=28 - 19,
         zero_index_keys=True,
     ),
+    # Chunks split a's image, whose last tokens open the group decode closes; b
+    # is text.
+    _SelectionCase(
+        name="image-split-across-chunks-and-decode",
+        blocks={"a": [5, 2, 9, 4], "b": [1, 3, 7]},
+        steps=(
+            (("a", 0, 10),),
+            (("a", 10, 21), ("b", 0, 22)),
+            (("b", 22, 23), ("a", 21, 27)),
+        )
+        + tuple((("b", 23 + k, 24 + k), ("a", 27 + k, 28 + k)) for k in range(12)),
+        scored_rows=(39 - 19) + (35 - 19),
+        rope_positions={
+            "a": _image_prompt_positions(39, image_start=3, height=4, width=6)
+        },
+    ),
 )
 
 
@@ -448,7 +499,9 @@ class TestQSASelection:
             # Every scored request and row gets its own evaluated chunk.
             monkeypatch.setattr(PagedQSAIndexer, "LAZY_BUDGET_BYTES", 0)
             monkeypatch.setattr(PagedQSAIndexer, "CHUNK_BUDGET_BYTES", 0)
-        harness = _SelectionHarness(zero_index_keys=case.zero_index_keys)
+        harness = _SelectionHarness(
+            zero_index_keys=case.zero_index_keys, rope_positions=case.rope_positions
+        )
         if case.fill_nan:
             harness.fill_pages_with_nan()
 

@@ -57,6 +57,7 @@ unsupported; leave `--video-pruning-rate` unset.
 | --- | --- | --- | --- | --- | --- |
 | Qwen3-VL | 🔵 | | native multimodal paged generation | image and video input | `mlx-community/Qwen3-VL-4B-Instruct-4bit` |
 | Qwen3.5 / 3.6 (dense and MoE) | 🔵 | | native multimodal paged generation | image and video input, including block-FP8 checkpoints. GGUF stays text-only | `mlx-community/Qwen3.5-4B-MLX-4bit` |
+| Qwen4 (35B-A3B) | 🔵 | | native multimodal paged generation | image and video input | `mlx-community/Qwen4-35B-A3B-4bit` |
 | Ternary-Bonsai 2 / 2.5 (PrismML) | 🔵 | | native multimodal paged generation | image input; `--language-model-only` supported; MLX packs only | `prism-ml/Ternary-Bonsai-2-2B-mlx-2bit` |
 | PaddleOCR-VL | 🔵 | | native multimodal paged generation | image input, no video | `PaddlePaddle/PaddleOCR-VL-1.6` |
 | LFM2-VL / LFM2.5-VL | 🔵 | 🔵 | native multimodal paged generation on the ShortConv text tower | image input, no video; one tile grid plus thumbnail per image; needs a checkpoint packaged for Transformers, which the MLX conversions are not | `LiquidAI/LFM2.5-VL-1.6B` |
@@ -248,9 +249,10 @@ Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and MLX-LM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-4bit`. The oQ4e checkpoint ships no chat template,
 so chat requests to it need `--chat-template`, such as
-`tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Images,
-speculative decoding (including MTP) and KV offloading are unsupported, prefix
-caching is turned off, and TurboQuant needs `--max-model-len 2051` or less.
+`tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B`. Speculative
+decoding (including MTP) and KV offloading are unsupported, prefix caching is
+turned off, and TurboQuant needs `--max-model-len 2051` or less. Image and video
+input is listed under multimodal models.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most

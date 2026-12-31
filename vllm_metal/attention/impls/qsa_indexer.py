@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 
 from vllm_metal.attention.caches.qsa_cache import QSAIndexerCache
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls.varlen_rope_compat import packed_mrope_positions
 from vllm_metal.attention.runtime.hybrid_plan import QSAIndexerGeometry
 
 logger = init_logger(__name__)
@@ -85,6 +86,8 @@ class QSAStepPlan:
     close_positions: mx.array
     close_rope_positions: mx.array
     member_sources: mx.array
+    # Indices of closed groups whose first position is read from the pages.
+    stored_position_groups: mx.array
     # Open-group raw keys from earlier steps that this step completes.
     read_requests: mx.array
     read_positions: mx.array
@@ -92,6 +95,8 @@ class QSAStepPlan:
     write_requests: mx.array
     write_positions: mx.array
     write_rows: mx.array
+    # Writes that are the first token of a multimodal open group.
+    opened_writes: mx.array
     # Per packed row: request, tokens seen and M-RoPE position ids.
     row_requests: mx.array
     query_ends: mx.array
@@ -128,6 +133,11 @@ class _StepPlanner:
         assert ctx.cu_seqlens is not None
         self._geometry = geometry
         self._num_qsa_layers = num_qsa_layers
+        positions = ctx.segment_positions or [None] * len(ctx.context_lens)
+        self._is_multimodal = np.array([p is not None for p in positions])
+        self._row_rope_positions = packed_mrope_positions(
+            ctx.cu_seqlens, ctx.offsets, positions
+        )
         self._spans = [
             (lo, hi, end - (hi - lo), end)
             for (lo, hi), end in zip(
@@ -162,18 +172,37 @@ class _StepPlanner:
             [np.arange(start, end) for _, _, start, end in self._spans]
         )
         query_ends = (row_positions + 1).astype(np.int32)
+        close_requests = np.concatenate(close_req)
         close_positions = np.concatenate(close_pos)
+        member_sources = np.concatenate(sources).reshape(-1, ratio)
+        write_requests = np.concatenate(write_req)
+        write_positions = np.concatenate(write_pos)
+        close_rope_positions = _text_positions(close_positions)
+        first_in_step = member_sources[:, 0] < num_rows
+        if self._is_multimodal.any() and first_in_step.any():
+            groups = np.flatnonzero(first_in_step)
+            close_rope_positions[..., _int32(groups)] = self._row_rope_positions[
+                ..., _int32(member_sources[groups, 0])
+            ]
         batches = self._score_batches()
         return QSAStepPlan(
-            close_requests=_int32(np.concatenate(close_req)),
+            close_requests=_int32(close_requests),
             close_positions=_int32(close_positions),
-            close_rope_positions=_text_positions(close_positions),
-            member_sources=_int32(np.concatenate(sources).reshape(-1, ratio)),
+            close_rope_positions=close_rope_positions,
+            member_sources=_int32(member_sources),
+            stored_position_groups=_int32(
+                np.flatnonzero(self._is_multimodal[close_requests] & ~first_in_step)
+            ),
             read_requests=_int32(np.concatenate(read_req)),
             read_positions=_int32(np.concatenate(read_pos)),
-            write_requests=_int32(np.concatenate(write_req)),
-            write_positions=_int32(np.concatenate(write_pos)),
+            write_requests=_int32(write_requests),
+            write_positions=_int32(write_positions),
             write_rows=_int32(np.concatenate(write_rows)),
+            opened_writes=_int32(
+                np.flatnonzero(
+                    self._is_multimodal[write_requests] & (write_positions % ratio == 0)
+                )
+            ),
             row_requests=_int32(
                 np.concatenate(
                     [
@@ -184,7 +213,7 @@ class _StepPlanner:
             ),
             query_ends=_int32(query_ends),
             host_query_ends=query_ends,
-            row_rope_positions=_text_positions(row_positions),
+            row_rope_positions=self._row_rope_positions,
             every_group=_finalize_groups(
                 mx.broadcast_to(mx.arange(topk, dtype=mx.int32), (num_rows, topk)),
                 _int32(query_ends // ratio),
@@ -350,7 +379,7 @@ class PagedQSAIndexer:
         ratio, width = geometry.compress_ratio, geometry.head_dim
         rows_per_page = block_size // ratio
         raw_keys = qk[:, geometry.n_heads * width :]
-        reused = []
+        reused, stored_positions = [], []
         if plan.read_requests.size:
             reused.append(
                 self._index_cache.gather_open(
@@ -364,8 +393,22 @@ class PagedQSAIndexer:
             pooled = indexer.k_layernorm(
                 mx.mean(members.astype(mx.float32), axis=1).astype(raw_keys.dtype)
             )[None, None]
+            rope_positions = plan.close_rope_positions
+            if plan.stored_position_groups.size:
+                stored = plan.stored_position_groups
+                stored_positions.append(
+                    self._index_cache.gather_open_positions(
+                        self._cache_idx,
+                        tables[
+                            plan.close_requests[stored],
+                            plan.close_positions[stored] // block_size,
+                        ],
+                    )
+                )
+                rope_positions = mx.array(rope_positions)
+                rope_positions[..., stored] = stored_positions[0].T[:, None]
             pooled, _ = self._attention.rotary_emb.apply_rotary(
-                pooled, pooled, plan.close_rope_positions
+                pooled, pooled, rope_positions
             )
             self._index_cache.write_compressed(
                 self._cache_idx,
@@ -381,6 +424,17 @@ class PagedQSAIndexer:
                 tables[plan.write_requests, plan.write_positions // block_size],
                 plan.write_positions % ratio,
                 after=reused,
+            )
+        if plan.opened_writes.size:
+            opened = plan.opened_writes
+            self._index_cache.write_open_positions(
+                self._cache_idx,
+                plan.row_rope_positions[:, 0, plan.write_rows[opened]].T,
+                tables[
+                    plan.write_requests[opened],
+                    plan.write_positions[opened] // block_size,
+                ],
+                after=stored_positions,
             )
 
     def select(

@@ -2626,6 +2626,28 @@ class TestQwen4HybridHook:
 
         assert vllm_config.model_config.max_model_len == resolved
 
+    @pytest.mark.parametrize("has_vision", [True, False])
+    def test_qwen4_takes_media_only_with_a_checkpoint_vision_config(
+        self, tmp_path, has_vision: bool
+    ) -> None:
+        config = dict(_TINY_QWEN4_MOE_CONFIG)
+        if not has_vision:
+            del config["vision_config"]
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        reset_config()
+        try:
+            vllm_config = EngineArgs(
+                model=str(tmp_path), skip_tokenizer_init=True
+            ).create_engine_config()
+        finally:
+            reset_config()
+
+        multimodal = vllm_config.model_config.multimodal_config
+        assert [
+            multimodal.get_limit_per_prompt(modality) > 0
+            for modality in ("image", "video")
+        ] == [has_vision, has_vision]
+
     def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
         (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
         reset_config()

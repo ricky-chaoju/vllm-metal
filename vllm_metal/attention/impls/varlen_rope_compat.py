@@ -194,7 +194,7 @@ def apply_packed_rope(
                 "apply_rotary(q, k, position_ids); only mlx_vlm "
                 "MRoPERotaryEmbedding-style M-RoPE is supported."
             )
-        position_ids = _packed_mrope_positions(cu_seqlens, offsets, positions)
+        position_ids = packed_mrope_positions(cu_seqlens, offsets, positions)
         rotated_q, rotated_k = apply_rotary(queries, keys, position_ids)
         return rotated_q, (rotated_k if apply_keys else keys)
 
@@ -220,7 +220,7 @@ def apply_packed_rope(
     return rotated_q, rotated_k
 
 
-def _packed_mrope_positions(
+def packed_mrope_positions(
     cu_seqlens: list[int],
     offsets: list[int] | None,
     positions: list[mx.array | None] | None,

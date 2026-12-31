@@ -78,6 +78,13 @@ class TestAutoBackboneMode:
             == "mlx-vlm"
         )
 
+    def test_qwen4_language_model_only_loads_from_mlx_vlm(self) -> None:
+        provider = DefaultModelAdapter().generation_model_provider(
+            SimpleNamespace(model_type="qwen4_exp"), is_multimodal=False
+        )
+
+        assert provider == "mlx-vlm"
+
     @pytest.mark.parametrize(
         ("text_type", "expected"),
         [
@@ -689,7 +696,7 @@ class TestNormalizeModelConfig:
         assert config.multimodal_config is mm
 
     def test_preserves_multimodal_config_for_other_models(self) -> None:
-        sentinel = SimpleNamespace(language_model_only=False)
+        sentinel = MultiModalConfig()
         model_config = SimpleNamespace(
             quantization=None,
             multimodal_config=sentinel,
@@ -706,7 +713,7 @@ class TestNormalizeModelConfig:
         monkeypatch.setenv("VLLM_METAL_MULTIMODAL_MODE", "multimodal-native")
         reset_config()
 
-        sentinel = SimpleNamespace(language_model_only=False)
+        sentinel = MultiModalConfig()
         model_config = SimpleNamespace(
             multimodal_config=sentinel,
             hf_config=SimpleNamespace(
@@ -799,6 +806,31 @@ class TestNormalizeModelConfig:
         assert multimodal_config.limit_per_prompt == {
             "image": ImageDummyOptions(count=4)
         }
+
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("prism_hadamard_qwen35", "Qwen3_5ForConditionalGeneration"),
+        ],
+    )
+    def test_qwen3_vl_adapter_refuses_embeddings_but_keeps_media(
+        self, model_type: str, architecture: str
+    ) -> None:
+        multimodal_config = MultiModalConfig(enable_mm_embeds=True)
+        model_config = SimpleNamespace(
+            quantization=None,
+            multimodal_config=multimodal_config,
+            hf_config=SimpleNamespace(
+                model_type=model_type, architectures=[architecture]
+            ),
+        )
+
+        DefaultModelAdapter().normalize_model_config(model_config)
+
+        assert multimodal_config.enable_mm_embeds is False
+        assert multimodal_config.get_limit_per_prompt("image") > 0
 
 
 class TestTextModel:
@@ -944,8 +976,8 @@ _QWEN3_VL_FRAME_TOKEN_IDS = {
 
 
 class TestBuildMultimodalAdapter:
-    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
-    def test_builds_qwen35_adapter_from_loaded_vlm(self, model_type: str) -> None:
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen4_exp"])
+    def test_builds_qwen3_vl_adapter_from_model_type(self, model_type: str) -> None:
         vision_tower = object()
         language_model = _Qwen35LanguageModelStub()
         model = SimpleNamespace(

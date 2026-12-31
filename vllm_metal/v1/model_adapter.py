@@ -415,15 +415,18 @@ _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES: frozenset[str] = frozenset(
 # Multimodal families that mlx-vlm builds even when served text-only, so one
 # library serves each model. The text-only path keeps the language model.
 MLX_VLM_TEXT_ONLY_MODEL_TYPES: frozenset[str] = frozenset(
-    {"inkling2_loop", "muse_glimmer"}
+    {"inkling2_loop", "muse_glimmer", "qwen4_exp"}
 )
 # Qwen3.6 checkpoints use the same dense and MoE wrappers as Qwen3.5.
 _QWEN35_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"})
 _QWEN35_ARCHITECTURES = frozenset(
     {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
 )
-_QWEN3_VL_MODEL_TYPES = _QWEN35_MODEL_TYPES | {"qwen3_vl"}
-_QWEN3_VL_ARCHITECTURES = _QWEN35_ARCHITECTURES | {"Qwen3VLForConditionalGeneration"}
+_QWEN3_VL_MODEL_TYPES = _QWEN35_MODEL_TYPES | {"qwen3_vl", "qwen4_exp"}
+_QWEN3_VL_ARCHITECTURES = _QWEN35_ARCHITECTURES | {
+    "Qwen3VLForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+}
 _PADDLEOCR_VL_MODEL_TYPES: frozenset[str] = frozenset({"paddleocr_vl"})
 _PADDLEOCR_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {"PaddleOCRVLForConditionalGeneration"}
@@ -588,6 +591,21 @@ class DefaultModelAdapter(ModelAdapter):
 
         return None
 
+    def _accepts_native_media(self, model_config: ModelConfig) -> bool:
+        """Return whether a native adapter and the checkpoint both take media."""
+        hf_config = model_config.hf_config
+        if self._native_multimodal_family(hf_config) is None:
+            return False
+        if hf_config.model_type != "qwen4_exp":
+            return True
+        # Transformers fills in the vision config that text conversions leave out.
+        from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+        checkpoint = get_hf_file_to_dict(
+            "config.json", model_config.model, model_config.revision
+        )
+        return bool(checkpoint and checkpoint.get("vision_config"))
+
     def multimodal_backbone_mode(
         self, model_config: ModelConfig, *, speculative_config: Any | None = None
     ) -> BackboneMode:
@@ -670,10 +688,11 @@ class DefaultModelAdapter(ModelAdapter):
         kept but audio is turned off unless the checkpoint has an audio
         encoder, and video is turned off on prefix-LM checkpoints, so the
         frontend rejects inputs the sidecar cannot serve. ``native`` keeps the
-        config but turns off every modality and ``--enable-mm-embeds`` when no
-        native adapter serves the checkpoint, so the frontend rejects inputs
-        the runner cannot serve. :meth:`multimodal_backbone_mode` is the
-        single source of truth for which mode applies.
+        config but turns off every modality when no native adapter serves the
+        checkpoint, and ``--enable-mm-embeds`` when the adapter cannot take
+        embeddings, so the frontend rejects inputs the runner cannot serve.
+        :meth:`multimodal_backbone_mode` is the single source of truth for
+        which mode applies.
         """
         if model_config.multimodal_config is None:
             return
@@ -726,22 +745,26 @@ class DefaultModelAdapter(ModelAdapter):
                     "multimodal embeddings."
                 )
             return
-        if self._native_multimodal_family(hf_config) is None:
+        accepts_media = self._accepts_native_media(model_config)
+        # vLLM lets embeddings past a 0 limit when --enable-mm-embeds is set, and
+        # the Qwen3-VL adapter encodes pixels only.
+        if model_config.multimodal_config.enable_mm_embeds and (
+            not accepts_media or self._native_multimodal_family(hf_config) == "qwen3_vl"
+        ):
+            logger.warning(
+                "Metal: multimodal embedding inputs are unsupported for this "
+                "model; overriding --enable-mm-embeds with False"
+            )
+            model_config.multimodal_config.enable_mm_embeds = False
+        if not accepts_media:
             self._restrict_modalities(
                 model_config.multimodal_config,
                 keep_image=False,
                 keep_audio=False,
                 keep_video=False,
             )
-            # vLLM lets embeddings past a 0 limit when --enable-mm-embeds is set.
-            if model_config.multimodal_config.enable_mm_embeds:
-                logger.warning(
-                    "Metal: multimodal embedding inputs are unsupported for this "
-                    "model; overriding --enable-mm-embeds with False"
-                )
-                model_config.multimodal_config.enable_mm_embeds = False
             logger.warning(
-                "Metal: no native multimodal adapter for model_type=%s "
+                "Metal: no native multimodal path for model_type=%s "
                 "(architectures=%s, multimodal_mode=%s); image, video and "
                 "audio inputs are refused",
                 getattr(hf_config, "model_type", "unknown"),
