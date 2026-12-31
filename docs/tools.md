@@ -91,3 +91,8 @@ When hosted macOS runners are unavailable, users with repository write access
 can comment `/ci test` on an open PR to run the regular PR test job
 (`scripts/test.sh` and mypy) on the same self-hosted Mac. The `Self-hosted test`
 check reports the result for the PR head at the time of the comment.
+
+Adding the `ready` label to a reviewed PR runs the same check on the labeled
+commit. Once it, `lint` and DCO pass and the PR has an approval, Mergify
+squash-merges it. A new push removes `ready`, so review the new commits and add
+it again.

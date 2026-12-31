@@ -1,3 +1,19 @@
+merge_protections_settings:
+  post_comment: false
+  auto_merge_conditions:
+    - label = ready
+
+merge_protections:
+- name: reviewed and tested
+  if:
+    - base = main
+    - label = ready
+  success_conditions:
+    - "#approved-reviews-by >= 1"
+    - check-success = Self-hosted test
+    - check-success = lint
+    - check-success = DCO
+
 pull_request_rules:
 - name: add 'needs-rebase' label on conflicts
   conditions:

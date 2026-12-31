@@ -43,6 +43,7 @@ def test_read_only_user_cannot_launch_pr_code(event, monkeypatch):
 
 def test_captured_fork_sha_and_original_check_are_used(event, monkeypatch):
     pr = {
+        "number": 42,
         "state": "open",
         "head": {"sha": "pr-sha", "repo": {"full_name": "contributor/fork"}},
     }
@@ -125,6 +126,7 @@ def test_comment_starts_only_its_own_check(event, monkeypatch, command, check):
     payload["comment"]["body"] = f"/ci {command}"
     event_path.write_text(json.dumps(payload))
     pr = {
+        "number": 42,
         "state": "open",
         "head": {"sha": "pr-sha", "repo": {"full_name": "contributor/fork"}},
     }
@@ -136,6 +138,68 @@ def test_comment_starts_only_its_own_check(event, monkeypatch, command, check):
     target = parity.start(command)
     assert (target["repository"], target["sha"]) == ("contributor/fork", "pr-sha")
     assert api.call_args.kwargs["data"]["name"] == check
+
+
+@pytest.fixture
+def label_event(event, monkeypatch):
+    payload = {
+        "action": "labeled",
+        "label": {"name": "ready"},
+        "sender": {"login": "reviewer"},
+        "pull_request": {
+            "number": 42,
+            "state": "open",
+            "head": {"sha": "labeled-sha", "repo": {"full_name": "contributor/fork"}},
+        },
+    }
+    Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(payload))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    return payload
+
+
+def test_ready_label_tests_the_labeled_commit(label_event, monkeypatch):
+    api = Mock(side_effect=[{"permission": "write"}, {"id": 7}])
+    monkeypatch.setattr(parity, "github_api", api)
+    target = parity.start("test")
+    assert target == {
+        "repository": "contributor/fork",
+        "sha": "labeled-sha",
+        "key": "pr-42",
+        "check_id": "7",
+    }
+    assert api.call_args.kwargs["data"]["head_sha"] == "labeled-sha"
+
+
+def test_ready_label_from_a_user_without_write_access_does_not_run(
+    label_event, monkeypatch
+):
+    api = Mock(return_value={"permission": "read"})
+    monkeypatch.setattr(parity, "github_api", api)
+    assert parity.start("test") is None
+    api.assert_called_once_with("collaborators/reviewer/permission")
+
+
+@pytest.mark.parametrize(
+    ("command", "label"), [("test", "documentation"), ("parity", "ready")]
+)
+def test_only_the_ready_label_starts_only_the_test_check(
+    label_event, monkeypatch, command, label
+):
+    label_event["label"]["name"] = label
+    Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(label_event))
+    api = Mock()
+    monkeypatch.setattr(parity, "github_api", api)
+    assert parity.start(command) is None
+    api.assert_not_called()
+
+
+def test_ready_report_flags_a_push_after_the_label(label_event, monkeypatch):
+    monkeypatch.setenv("PARITY_TESTED_SHA", "labeled-sha")
+    api = Mock(side_effect=[{"head": {"sha": "newer-sha"}}, {}])
+    monkeypatch.setattr(parity, "github_api", api)
+    parity.finish("99", "success", "test")
+    assert api.call_args_list[0].args == ("pulls/42",)
+    assert "Outdated" in api.call_args.kwargs["data"]["output"]["summary"]
 
 
 def test_summary_preserves_parity_counts_and_missing_batches(tmp_path):

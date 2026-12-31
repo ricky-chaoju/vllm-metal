@@ -21,6 +21,8 @@ COMMANDS = {
     "bench": ("Benchmark", "per-model TTFT, TPOT and memory tables."),
     "test": ("Self-hosted test", "the test and type check logs."),
 }
+# Adding this label to a PR also requests `/ci test`.
+READY_LABEL = "ready"
 
 
 def workflow_url() -> str:
@@ -57,13 +59,24 @@ def resolve_target(command: str = "parity") -> dict | None:
             "key": "nightly",
         }
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    if (
+    labeled = event_name == "pull_request_target"
+    if labeled:
+        if (
+            command != "test"
+            or event["action"] != "labeled"
+            or event["label"]["name"] != READY_LABEL
+        ):
+            return None
+        login = event["sender"]["login"]
+    elif (
         event_name != "issue_comment"
         or event.get("issue", {}).get("pull_request") is None
         or event.get("comment", {}).get("body") != f"/ci {command}"
     ):
         return None
-    username = urllib.parse.quote(event["comment"]["user"]["login"], safe="")
+    else:
+        login = event["comment"]["user"]["login"]
+    username = urllib.parse.quote(login, safe="")
     try:
         permission = github_api(f"collaborators/{username}/permission")["permission"]
     except urllib.error.HTTPError as error:
@@ -72,14 +85,17 @@ def resolve_target(command: str = "parity") -> dict | None:
         raise
     if permission not in {"admin", "maintain", "write"}:
         return None
-    number = int(event["issue"]["number"])
-    pr = github_api(f"pulls/{number}")
+    if labeled:
+        # The labeled commit: a push after the label has not been reviewed.
+        pr = event["pull_request"]
+    else:
+        pr = github_api(f"pulls/{int(event['issue']['number'])}")
     if pr["state"] != "open" or not pr["head"]["repo"]:
         return None
     return {
         "repository": pr["head"]["repo"]["full_name"],
         "sha": pr["head"]["sha"],
-        "key": f"pr-{number}",
+        "key": f"pr-{pr['number']}",
     }
 
 
@@ -111,9 +127,9 @@ def finish(check_id: str, result: str, command: str = "parity") -> None:
     conclusion = result if result in {"success", "cancelled"} else "failure"
     tested_sha = os.environ["PARITY_TESTED_SHA"]
     summary = f"Tested commit: `{tested_sha}`.\n\n"
-    if os.environ["GITHUB_EVENT_NAME"] == "issue_comment":
+    if os.environ["GITHUB_EVENT_NAME"] in ("issue_comment", "pull_request_target"):
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        number = int(event["issue"]["number"])
+        number = int((event.get("issue") or event["pull_request"])["number"])
         try:
             head_sha = github_api(f"pulls/{number}")["head"]["sha"]
             freshness = (
